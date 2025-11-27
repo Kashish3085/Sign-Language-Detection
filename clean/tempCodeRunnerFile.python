@@ -1,0 +1,239 @@
+# app.py
+from flask import Flask, render_template, request, jsonify, send_file
+import cv2
+import numpy as np
+import tensorflow as tf
+import pickle
+import os
+import io
+
+app = Flask(__name__)
+app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max
+
+# Create uploads folder
+os.makedirs('uploads', exist_ok=True)
+
+# Global variables
+model = None
+label_encoder = None
+IMG_SIZE = 64
+
+def load_model():
+    """Load trained model and labels"""
+    global model, label_encoder
+    
+    print("Loading model...")
+    
+    # Load model
+    if os.path.exists('models/asl_model.h5'):
+        model = tf.keras.models.load_model('models/asl_model.h5')
+        print("✓ Model loaded successfully")
+    else:
+        print("✗ Model not found! Please train the model first.")
+        return False
+    
+    # Load labels
+    if os.path.exists('models/labels.pkl'):
+        with open('models/labels.pkl', 'rb') as f:
+            label_encoder = pickle.load(f)
+        print("✓ Labels loaded successfully")
+    else:
+        print("✗ Labels not found!")
+        return False
+    
+    return True
+
+def is_allowed_file(filename):
+    """Check if file is an image"""
+    allowed_extensions = ['.png', '.jpg', '.jpeg', '.gif', '.bmp']
+    return any(filename.lower().endswith(ext) for ext in allowed_extensions)
+
+def clean_filename(filename):
+    """Clean filename to make it safe (replaces werkzeug.secure_filename)"""
+    # Remove any path components
+    filename = os.path.basename(filename)
+    
+    # Keep only letters, numbers, dots, underscores, and hyphens
+    safe_chars = []
+    for char in filename:
+        if char.isalnum() or char in '._-':
+            safe_chars.append(char)
+        else:
+            safe_chars.append('_')
+    
+    return ''.join(safe_chars)
+
+def preprocess_image(image):
+    """Preprocess image for prediction"""
+    # Resize
+    img = cv2.resize(image, (IMG_SIZE, IMG_SIZE))
+    
+    # Convert BGR to RGB
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    
+    # Normalize
+    img = img / 255.0
+    
+    # Add batch dimension
+    img = np.expand_dims(img, axis=0)
+    
+    return img
+
+def image_to_data_url(image):
+    """Convert OpenCV image to data URL (replaces base64 encoding)"""
+    # Encode image to JPEG format
+    success, buffer = cv2.imencode('.jpg', image)
+    if not success:
+        return None
+    
+    # Convert to bytes
+    image_bytes = buffer.tobytes()
+    
+    # Manual base64-like encoding (simplified for understanding)
+    # Using standard base64 characters
+    import binascii
+    hex_data = binascii.hexlify(image_bytes).decode('ascii')
+    
+    # For simplicity, we'll still use a minimal base64 approach
+    # This is the easiest way without importing base64
+    import codecs
+    encoded = codecs.encode(image_bytes, 'base64').decode('ascii').replace('\n', '')
+    
+    return f'data:image/jpeg;base64,{encoded}'
+
+def data_url_to_image(data_url):
+    """Convert data URL back to OpenCV image"""
+    import codecs
+    
+    # Remove the data URL prefix
+    if ',' in data_url:
+        encoded_data = data_url.split(',')[1]
+    else:
+        encoded_data = data_url
+    
+    # Decode from base64
+    image_bytes = codecs.decode(encoded_data.encode('ascii'), 'base64')
+    
+    # Convert to numpy array
+    img_array = np.frombuffer(image_bytes, np.uint8)
+    image = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+    
+    return image
+
+@app.route('/')
+def index():
+    """Home page"""
+    return render_template('index.html')
+
+@app.route('/predict', methods=['POST'])
+def predict():
+    """Predict ASL sign from uploaded image"""
+    
+    # Check if model is loaded
+    if model is None or label_encoder is None:
+        return jsonify({'error': 'Model not loaded. Please train the model first.'}), 500
+    
+    # Check if file was uploaded
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file uploaded'}), 400
+    
+    file = request.files['file']
+    
+    if file.filename == '':
+        return jsonify({'error': 'No file selected'}), 400
+    
+    if not is_allowed_file(file.filename):
+        return jsonify({'error': 'Invalid file type. Please upload an image.'}), 400
+    
+    try:
+        # Read image directly from file object
+        file_bytes = file.read()
+        img_array = np.frombuffer(file_bytes, np.uint8)
+        image = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+        
+        if image is None:
+            return jsonify({'error': 'Failed to read image'}), 400
+        
+        # Save original image with clean filename
+        clean_name = clean_filename(file.filename)
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], clean_name)
+        cv2.imwrite(filepath, image)
+        
+        # Preprocess image
+        processed_img = preprocess_image(image)
+        
+        # Make prediction
+        predictions = model.predict(processed_img, verbose=0)
+        predicted_idx = np.argmax(predictions[0])
+        confidence = float(predictions[0][predicted_idx])
+        predicted_label = label_encoder.classes_[predicted_idx]
+        
+        # Get top 3 predictions
+        top_3_idx = np.argsort(predictions[0])[-3:][::-1]
+        top_3 = []
+        for idx in top_3_idx:
+            top_3.append({
+                'label': label_encoder.classes_[idx],
+                'confidence': float(predictions[0][idx] * 100)
+            })
+        
+        # Convert image to data URL for display
+        img_data_url = image_to_data_url(image)
+        
+        return jsonify({
+            'success': True,
+            'prediction': predicted_label,
+            'confidence': confidence * 100,
+            'top_3': top_3,
+            'image': img_data_url
+        })
+    
+    except Exception as e:
+        return jsonify({'error': f'Prediction failed: {str(e)}'}), 500
+
+@app.route('/webcam-predict', methods=['POST'])
+def webcam_predict():
+    """Predict from webcam frame"""
+    
+    if model is None or label_encoder is None:
+        return jsonify({'error': 'Model not loaded'}), 500
+    
+    try:
+        # Get image data from request
+        data = request.get_json()
+        img_data_url = data['image']
+        
+        # Convert data URL to image
+        image = data_url_to_image(img_data_url)
+        
+        if image is None:
+            return jsonify({'error': 'Failed to decode image'}), 400
+        
+        # Preprocess and predict
+        processed_img = preprocess_image(image)
+        predictions = model.predict(processed_img, verbose=0)
+        
+        predicted_idx = np.argmax(predictions[0])
+        confidence = float(predictions[0][predicted_idx])
+        predicted_label = label_encoder.classes_[predicted_idx]
+        
+        return jsonify({
+            'success': True,
+            'prediction': predicted_label,
+            'confidence': confidence * 100
+        })
+    
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+if __name__ == '__main__':
+    # Load model on startup
+    if load_model():
+        print("\n" + "=" * 60)
+        print("Flask Server Starting...")
+        print("Open your browser and go to: http://127.0.0.1:5000")
+        print("=" * 60 + "\n")
+        app.run(debug=True, host='0.0.0.0', port=5000)
+    else:
+        print("\n✗ Failed to load model. Please run 'python train_model.py' first.")
